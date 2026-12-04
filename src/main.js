@@ -17,6 +17,8 @@ const {
   dialog,
   desktopCapturer,
   systemPreferences,
+  Tray,
+  nativeImage,
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
@@ -31,6 +33,10 @@ const { createNativeSpeechService } = require('./native-speech');
 const { createShareBorder } = require('./share-border');
 const { createSpeechAuthorization } = require('./speech-authorization');
 const { createScreenAnnotate } = require('./screen-annotate');
+const { shouldHideOnClose, showMainWindow, trayMenuTemplate, TRAY_TIP, TRAY_HINT } = require('./tray');
+
+// Windows groups and names system popups by this id. Fixed, so alerts say "HiveLogic" and keep working across updates.
+if (process.platform === 'win32') app.setAppUserModelId('net.ghgrp.hivelogic');
 
 // HL_APP_URL / HL_SIMULATE_OFFLINE / HL_DEBUG are dev-only overrides.
 const APP_URL = process.env.HL_APP_URL || 'https://hivelogic-live.vercel.app/';
@@ -56,6 +62,42 @@ function log(message) {
 }
 
 let mainWindow = null;
+// Tray (Windows). `quitting` is true once the app is really on its way out, so the window's close button stops hiding it.
+let tray = null;
+let quitting = false;
+
+function ensureTray() {
+  if (tray || process.platform !== 'win32') return;
+  try {
+    tray = new Tray(nativeImage.createFromPath(path.join(__dirname, '..', 'assets', 'tray.ico')));
+    tray.setToolTip(TRAY_TIP);
+    tray.setContextMenu(
+      Menu.buildFromTemplate(
+        trayMenuTemplate({
+          onOpen: () => showMainWindow(mainWindow),
+          onQuit: () => { quitting = true; app.quit(); },
+        })
+      )
+    );
+    tray.on('click', () => showMainWindow(mainWindow));
+  } catch (e) {
+    // No tray means the X must not hide the window, or HiveLogic would be running with nothing to click.
+    tray = null;
+    log('tray failed: ' + (e && e.message));
+  }
+}
+
+// The first time the window goes to the tray, say once that the app is still running. Remembered in a small file so it is not repeated.
+function showTrayHintOnce() {
+  if (!tray) return;
+  const flag = path.join(app.getPath('userData'), 'tray-hint-shown');
+  try {
+    if (fs.existsSync(flag)) return;
+    tray.displayBalloon({ title: TRAY_HINT.title, content: TRAY_HINT.content });
+    fs.writeFileSync(flag, new Date().toISOString());
+  } catch (_) { /* a missing hint must never break closing the window */ }
+}
+
 let cache = null;
 let lastServedFromCache = false;
 const nativeSpeech = createNativeSpeechService();
@@ -313,12 +355,8 @@ const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
-    }
-  });
+  // Opening HiveLogic again (Start menu, shortcut) brings back the window, also when it is hidden in the tray.
+  app.on('second-instance', () => showMainWindow(mainWindow));
 }
 
 /* ------------------------------------------------------------------ */
@@ -437,6 +475,8 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       spellcheck: true,
+      // Windows keeps the app running in the tray with the window hidden; the page must keep its live connection so alerts still arrive.
+      backgroundThrottling: false,
     },
   });
 
@@ -481,7 +521,20 @@ function createWindow() {
   });
   mainWindow.webContents.on('render-process-gone', () => stopShareBorder());
 
-  mainWindow.on('close', () => saveWindowState(mainWindow));
+  mainWindow.on('close', (e) => {
+    saveWindowState(mainWindow);
+    // Windows: the X hides HiveLogic into the tray so message and call popups keep coming. Quit from the tray really closes it.
+    if (shouldHideOnClose({ platform: process.platform, quitting }) && (ensureTray(), tray)) {
+      e.preventDefault();
+      // A share or markup layer must not stay on screen over a hidden app.
+      stopScreenAnnotate();
+      stopShareBorder();
+      mainWindow.hide();
+      showTrayHintOnce();
+    }
+  });
+  // Windows signing out or shutting down must not be held up by the tray.
+  mainWindow.on('session-end', () => { quitting = true; });
   mainWindow.on('closed', () => {
     speechAuthorization.clear();
     wakeEnabledSenders.clear();
@@ -546,6 +599,11 @@ ipcMain.handle('hl-retry-online', () => {
   if (mainWindow) mainWindow.loadURL(APP_URL);
 });
 ipcMain.handle('hl-cache-stats', () => cache.stats());
+// A clicked popup asks for the window to come forward (it may be hidden in the tray). Only the HiveLogic site can ask.
+ipcMain.handle('hl-show-window', (event) => {
+  if (!isTrustedIpcSender(event, TRUSTED_APP_ORIGIN)) return false;
+  return showMainWindow(mainWindow);
+});
 ipcMain.handle('hl-restart-to-update', () => {
   try {
     const { autoUpdater } = require('electron-updater');
@@ -765,6 +823,7 @@ app.on('window-all-closed', () => {
 });
 
 app.on('before-quit', () => {
+  quitting = true;
   speechAuthorization.clear();
   wakeEnabledSenders.clear();
   nativeSpeech.cancelRecognition();
@@ -777,6 +836,8 @@ app.on('before-quit', () => {
 app.on('will-quit', () => {
   stopScreenAnnotate();
   stopShareBorder();
+  try { if (tray) tray.destroy(); } catch (_) {}
+  tray = null;
   try {
     globalShortcut.unregisterAll();
   } catch (_) {}

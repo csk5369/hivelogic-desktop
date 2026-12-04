@@ -136,11 +136,26 @@ function isAllowedCallMediaCheck(permission, requestingOrigin, details, trustedO
   return kinds.length > 0 && kinds.every((k) => k === 'audio' || k === 'video');
 }
 
+/* Windows popups (2026-12-04): a message or call alert from HiveLogic may show as a system popup. Only the HiveLogic site can ask;
+   every other site, and every other permission, is still refused. */
+function isAllowedNotificationRequest(permission, details, trustedOrigin = TRUSTED_APP_ORIGIN) {
+  if (permission !== 'notifications') return false;
+  return isTrustedOrigin((details && (details.requestingUrl || details.securityOrigin)) || '', trustedOrigin);
+}
+
+function isAllowedNotificationCheck(permission, requestingOrigin, details, trustedOrigin = TRUSTED_APP_ORIGIN) {
+  if (permission !== 'notifications') return false;
+  const origin = requestingOrigin || (details && (details.requestingUrl || details.securityOrigin || details.embeddingOrigin)) || '';
+  return isTrustedOrigin(origin, trustedOrigin);
+}
+
 function installCallMediaPolicy(electronSession, trustedOrigin = TRUSTED_APP_ORIGIN) {
   electronSession.setPermissionRequestHandler((_webContents, permission, callback, details) => {
     let allowed = false;
     try {
-      allowed = isAllowedCallMediaRequest(permission, details, trustedOrigin);
+      allowed =
+        isAllowedCallMediaRequest(permission, details, trustedOrigin) ||
+        isAllowedNotificationRequest(permission, details, trustedOrigin);
     } catch (_) {
       allowed = false;
     }
@@ -148,7 +163,10 @@ function installCallMediaPolicy(electronSession, trustedOrigin = TRUSTED_APP_ORI
   });
   electronSession.setPermissionCheckHandler((_webContents, permission, requestingOrigin, details) => {
     try {
-      return isAllowedCallMediaCheck(permission, requestingOrigin, details, trustedOrigin);
+      return (
+        isAllowedCallMediaCheck(permission, requestingOrigin, details, trustedOrigin) ||
+        isAllowedNotificationCheck(permission, requestingOrigin, details, trustedOrigin)
+      );
     } catch (_) {
       return false;
     }
@@ -160,6 +178,8 @@ module.exports = {
   installCallMediaPolicy,
   isAllowedCallMediaRequest,
   isAllowedCallMediaCheck,
+  isAllowedNotificationRequest,
+  isAllowedNotificationCheck,
   installAudioPermissionPolicy,
   isAllowedAudioPermissionCheck,
   isAllowedAudioPermissionRequest,

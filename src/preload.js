@@ -227,6 +227,10 @@ function normalizeAnnotateState(value) {
 contextBridge.exposeInMainWorld('hivelogicDesktop', {
   version: () => ipcRenderer.invoke('hl-get-version'),
   cacheStats: () => ipcRenderer.invoke('hl-cache-stats'),
+  // Bring the app window forward (it may be hidden in the tray). Used when a popup is clicked.
+  showWindow: async () => {
+    try { return (await ipcRenderer.invoke('hl-show-window')) === true; } catch (_) { return false; }
+  },
   startScreenAnnotate: async () => {
     try {
       return normalizeAnnotateState(await ipcRenderer.invoke('hl-screen-annotate-start'));
